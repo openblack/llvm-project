@@ -129,22 +129,39 @@ void ArchiveFile::parse() {
     }
   }
 
+  if (ctx.symtab.recordForVC6Search())
+    ctx.symtab.vc6Archives.push_back(this);
+
   // Read the symbol table to construct Lazy objects.
   for (const Archive::Symbol &sym : file->symbols())
     ctx.symtab.addLazyArchive(this, sym);
 }
 
-// Returns a buffer pointing to a member file containing a given symbol.
-void ArchiveFile::addMember(const Archive::Symbol &sym) {
+// Enqueues a load of the member file containing a given symbol.
+bool ArchiveFile::addMember(const Archive::Symbol &sym) {
   const Archive::Child &c =
       CHECK(sym.getMember(), "could not get the member for symbol " +
                                  toCOFFString(symtab.ctx, sym));
 
-  // Return an empty buffer if we have already returned the same buffer.
+  // Do nothing if we have already enqueued the same member.
   if (!seen.insert(c.getChildOffset()).second)
-    return;
+    return false;
 
   symtab.ctx.driver.enqueueArchiveMember(c, sym, getName());
+  return true;
+}
+
+bool ArchiveFile::definesSymbol(StringRef name) {
+  if (symbolIndex.empty())
+    for (const Archive::Symbol &sym : file->symbols())
+      symbolIndex.try_emplace(llvm::CachedHashStringRef(sym.getName()), sym);
+  return symbolIndex.count(llvm::CachedHashStringRef(name));
+}
+
+bool ArchiveFile::addMemberFor(StringRef name) {
+  if (!definesSymbol(name))
+    return false;
+  return addMember(symbolIndex.find(llvm::CachedHashStringRef(name))->second);
 }
 
 std::vector<MemoryBufferRef>
@@ -229,6 +246,16 @@ void ObjFile::parse() {
     coffObj.reset(obj);
   } else {
     Fatal(symtab.ctx) << toString(this) << " is not a COFF file";
+  }
+
+  // An i386 link searches libraries like vc6 link.exe, which has to be known
+  // before this file's symbols are resolved; SymbolTable::addFile only takes
+  // the machine from the file afterwards.
+  COFFLinkerContext &ctx = symtab.ctx;
+  if (getMachineType() == I386 &&
+      ctx.config.machine == IMAGE_FILE_MACHINE_UNKNOWN) {
+    ctx.config.machineInferred = true;
+    ctx.driver.setMachine(I386);
   }
 
   // Read section and symbol tables.

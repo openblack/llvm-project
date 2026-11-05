@@ -442,11 +442,19 @@ void LinkerDriver::parseDirectives(InputFile *file) {
       if (std::optional<StringRef> path = findLibIfNew(arg->getValue()))
         enqueuePath(*path, false, false);
       break;
-    case OPT_entry:
+    case OPT_entry: {
       if (!arg->getValue()[0])
         Fatal(ctx) << "missing entry point symbol name";
+      SymbolTable &symtab = ctx.symtab;
+      size_t numRefs = symtab.vc6Refs.size();
       ctx.config.entry = addUndefined(mangle(arg->getValue()), true);
+      // link.exe references it once it has read the objects; see linkerMain.
+      if (symtab.vc6Refs.size() > numRefs) {
+        symtab.vc6RefSet.erase(symtab.vc6Refs.back());
+        symtab.vc6Refs.pop_back();
+      }
       break;
+    }
     case OPT_failifmismatch:
       checkFailIfMismatch(arg->getValue(), file);
       break;
@@ -1140,6 +1148,75 @@ bool LinkerDriver::run() {
     taskQueue.pop_front();
   }
   return didWork;
+}
+
+// Loads archive members in the order vc6 link.exe does, which decides where
+// their code goes. link.exe reads every object first, then goes round the
+// libraries in the order they were read, the /defaultlib ones last. Each
+// library is searched for each unresolved symbol in the order the symbols
+// were first referenced, and a member it loads is read at once, so the
+// symbols the member references are searched for in the same library before
+// moving on; a /defaultlib it names joins the end of the list. A symbol that
+// only an earlier library defines waits for the next time round.
+//
+// link.exe searches a library again only if objects have added names to its
+// symbol table since the library was last searched; a library that joins the
+// list counts as searched when the search last came to the end of the list.
+// It stops when no library is due or nothing is unresolved. So a library
+// that joins late may never be searched for a symbol that was unresolved
+// before it joined. An unresolved symbol that several libraries define comes
+// from whichever is searched first, which is not necessarily the one read
+// first.
+void LinkerDriver::searchLibrariesLikeVC6() {
+  SymbolTable &symtab = ctx.symtab;
+  std::vector<ArchiveFile *> &libs = symtab.vc6Archives;
+  std::vector<Symbol *> &refs = symtab.vc6Refs;
+  auto isUnresolved = [](Symbol *s) {
+    auto *u = dyn_cast<Undefined>(s);
+    return (u && !u->weakAlias) || isa<LazyArchive>(s);
+  };
+
+  // Libraries read since the last run of the search count as searched when
+  // it was last at the end of the list.
+  std::vector<int64_t> &searchedAt = symtab.vc6SearchedAt;
+  int64_t &endOfListAt = symtab.vc6EndOfListAt;
+  searchedAt.resize(libs.size(), endOfListAt);
+  size_t idle = 0;
+  for (size_t i = 0;
+       !libs.empty() && idle < libs.size() && llvm::any_of(refs, isUnresolved);
+       i = (i + 1) % libs.size()) {
+    if ((int64_t)symtab.vc6NameCount <= searchedAt[i]) {
+      ++idle;
+    } else {
+      idle = 0;
+      ArchiveFile *lib = libs[i];
+      for (size_t j = 0; j < refs.size(); ++j) {
+        Symbol *s = refs[j];
+        if (!isUnresolved(s) || !lib->addMemberFor(s->getName()))
+          continue;
+        s->pendingArchiveLoad = true;
+        size_t numImports = ctx.importFileInstances.size();
+        run();
+        // link.exe also loads the import descriptor objects that a short
+        // import member refers to; their references are new names.
+        for (size_t k = numImports; k < ctx.importFileInstances.size(); ++k) {
+          StringRef dll = sys::path::stem(ctx.importFileInstances[k]->dllName);
+          std::string desc = ("__IMPORT_DESCRIPTOR_" + dll).str();
+          if (symtab.vc6Names.count(llvm::CachedHashStringRef(desc)) ||
+              !lib->definesSymbol(desc))
+            continue;
+          symtab.addVC6Name(saver().save(desc), /*counts=*/false);
+          symtab.addVC6Name("__NULL_IMPORT_DESCRIPTOR", /*counts=*/true);
+          symtab.addVC6Name(saver().save("\x7f" + dll + "_NULL_THUNK_DATA"),
+                            /*counts=*/true);
+        }
+      }
+      searchedAt[i] = symtab.vc6NameCount;
+      searchedAt.resize(libs.size(), endOfListAt);
+    }
+    if (i == libs.size() - 1)
+      endOfListAt = symtab.vc6NameCount;
+  }
 }
 
 // Parses a /vc6imports: file: "descriptor <dll>", "slot <__imp_symbol>",
@@ -2309,6 +2386,9 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
     return false;
   };
 
+  // link.exe references /include and /entry symbols before any object's.
+  size_t refsBeforeInputs = ctx.symtab.vc6Refs.size();
+
   // Create a list of input files. These can be given as OPT_INPUT options
   // and OPT_wholearchive_file options, and we also need to track OPT_start_lib
   // and OPT_end_lib.
@@ -2342,6 +2422,12 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
     }
   }
 
+  // link.exe searches /defaultlib libraries after the command line's and
+  // before those named by objects; note where the command line's end.
+  size_t vc6CommandLineArchives = 0;
+  enqueueTask(
+      [&]() { vc6CommandLineArchives = ctx.symtab.vc6Archives.size(); });
+
   // Read all input files given via the command line.
   run();
   if (errorCount())
@@ -2371,12 +2457,18 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
 
   // Process files specified as /defaultlib. These must be processed after
   // addWinSysRootLibSearchPaths(), which is why they are in a separate loop.
+  size_t vc6ArchivesBeforeDefaultlib = ctx.symtab.vc6Archives.size();
   for (auto *arg : args.filtered(OPT_defaultlib))
     if (std::optional<StringRef> path = findLibIfNew(arg->getValue()))
       enqueuePath(*path, false, false);
   run();
   if (errorCount())
     return;
+  if (ctx.symtab.vc6LibrarySearch()) {
+    std::vector<ArchiveFile *> &libs = ctx.symtab.vc6Archives;
+    std::rotate(libs.begin() + vc6CommandLineArchives,
+                libs.begin() + vc6ArchivesBeforeDefaultlib, libs.end());
+  }
 
   // Handle /RELEASE
   if (args.hasArg(OPT_release))
@@ -2464,7 +2556,17 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
       if (!arg->getValue()[0])
         Fatal(ctx) << "missing entry point symbol name";
       config->entry = addUndefined(mangle(arg->getValue()), true);
-    } else if (!config->entry && !config->noEntry) {
+      std::vector<Symbol *> &refs = ctx.symtab.vc6Refs;
+      size_t i = llvm::find(refs, config->entry) - refs.begin();
+      if (ctx.symtab.deferArchiveLoads() && i < refs.size() &&
+          i > refsBeforeInputs)
+        std::rotate(refs.begin() + refsBeforeInputs, refs.begin() + i,
+                    refs.begin() + i + 1);
+    } else if (config->entry) {
+      // From an object's /entry, which link.exe references once it has read
+      // the objects, as it does an inferred entry point.
+      ctx.symtab.addUndefined(config->entry->getName());
+    } else if (!config->noEntry) {
       if (args.hasArg(OPT_dll)) {
         StringRef s = (config->machine == I386) ? "__DllMainCRTStartup@12"
                                                 : "_DllMainCRTStartup";
@@ -2617,19 +2719,42 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   // converge.
   {
     llvm::TimeTraceScope timeScope("Add unresolved symbols");
+    bool vc6Search = ctx.symtab.vc6LibrarySearch();
+    size_t vc6SearchedRefs = 0;
+    uint64_t vc6SearchedCount = 0;
     do {
+      // On i386, load archive members as vc6 link.exe would, before anything
+      // below looks at what is defined.
+      if (vc6Search) {
+        searchLibrariesLikeVC6();
+        vc6SearchedRefs = ctx.symtab.vc6Refs.size();
+        vc6SearchedCount = ctx.symtab.vc6NameCount;
+      }
+
       // Windows specific -- if entry point is not found,
       // search for its mangled names.
       if (config->entry)
         mangleMaybe(config->entry);
 
       // Windows specific -- Make sure we resolve all dllexported symbols.
-      for (Export &e : config->exports) {
-        if (!e.forwardTo.empty())
+      // vc6 link.exe references them from the export object it makes after
+      // searching the libraries, in name order; the object's own names make
+      // every library due to be searched again.
+      SmallVector<Export *, 0> exports;
+      for (Export &e : config->exports)
+        exports.push_back(&e);
+      if (vc6Search && !exports.empty()) {
+        llvm::stable_sort(exports, [](const Export *a, const Export *b) {
+          return a->name < b->name;
+        });
+        ctx.symtab.addVC6Name("<export object>", /*counts=*/true);
+      }
+      for (Export *e : exports) {
+        if (!e->forwardTo.empty())
           continue;
-        e.sym = addUndefined(e.name, !e.data);
-        if (e.source != ExportSource::Directives)
-          e.symbolName = mangleMaybe(e.sym);
+        e->sym = addUndefined(e->name, !e->data);
+        if (e->source != ExportSource::Directives)
+          e->symbolName = mangleMaybe(e->sym);
       }
 
       // Add weak aliases. Weak aliases is a mechanism to give remaining
@@ -2677,7 +2802,11 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
           if (isa_and_nonnull<LazyArchive>(ctx.symtab.find(arg->getValue())))
             addUndefined(arg->getValue());
       }
-    } while (run());
+    } while (run() ||
+             (vc6Search && (ctx.symtab.vc6Refs.size() != vc6SearchedRefs ||
+                            ctx.symtab.vc6NameCount != vc6SearchedCount)));
+    // From here on, archive members load as soon as they are referenced.
+    ctx.symtab.vc6SearchDone = true;
   }
 
   // Handle /includeglob

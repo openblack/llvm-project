@@ -72,6 +72,7 @@ void SymbolTable::addFile(InputFile *file) {
       }
       ctx.bitcodeFileInstances.push_back(f);
     } else if (auto *f = dyn_cast<ImportFile>(file)) {
+      f->objFilesBefore = ctx.objFileInstances.size();
       ctx.importFileInstances.push_back(f);
     }
   }
@@ -537,7 +538,8 @@ bool SymbolTable::resolveRemainingUndefines() {
             imp = findLocalSym(*mangledName);
         }
       }
-      if (imp && imp->isLazy()) {
+      // vc6 link.exe's library search has had its say on what is loaded.
+      if (imp && imp->isLazy() && !vc6LibrarySearch()) {
         forceLazy(imp);
         foundLazy = true;
         continue;
@@ -592,6 +594,9 @@ std::pair<Symbol *, bool> SymbolTable::insert(StringRef name, InputFile *file) {
   std::pair<Symbol *, bool> result = insert(name);
   if (!file || !isa<BitcodeFile>(file))
     result.first->isUsedInRegularObj = true;
+  if (file && (isa<ObjFile>(file) || isa<BitcodeFile>(file)) &&
+      recordForVC6Search())
+    addVC6Name(name, /*counts=*/true);
   return result;
 }
 
@@ -647,14 +652,37 @@ void SymbolTable::initializeECThunks() {
   });
 }
 
+bool SymbolTable::vc6LibrarySearch() const {
+  return ctx.config.machine == I386 && !ctx.config.mingw;
+}
+
+bool SymbolTable::deferArchiveLoads() const {
+  return !vc6SearchDone && vc6LibrarySearch();
+}
+
+// Also while the machine is unknown, which it is when /include symbols are
+// referenced and an archive given ahead of the objects is read; nothing is
+// deferred then.
+bool SymbolTable::recordForVC6Search() const {
+  return !vc6SearchDone && !ctx.config.mingw &&
+         (ctx.config.machine == I386 ||
+          ctx.config.machine == IMAGE_FILE_MACHINE_UNKNOWN);
+}
+
 Symbol *SymbolTable::addUndefined(StringRef name, InputFile *f,
                                   bool overrideLazy) {
   auto [s, wasInserted] = insert(name, f);
+  if (recordForVC6Search()) {
+    if (!f)
+      addVC6Name(name, /*counts=*/true);
+    if (vc6RefSet.insert(s).second)
+      vc6Refs.push_back(s);
+  }
   if (wasInserted || (s->isLazy() && overrideLazy)) {
     replaceSymbol<Undefined>(s, name);
     return s;
   }
-  if (s->isLazy())
+  if (s->isLazy() && !(isa<LazyArchive>(s) && deferArchiveLoads()))
     forceLazy(s);
   return s;
 }
@@ -709,6 +737,8 @@ void SymbolTable::addLazyArchive(ArchiveFile *f, const Archive::Symbol &sym) {
   }
   auto *u = dyn_cast<Undefined>(s);
   if (!u || (u->weakAlias && !u->isECAlias(machine)) || s->pendingArchiveLoad)
+    return;
+  if (deferArchiveLoads())
     return;
   s->pendingArchiveLoad = true;
   f->addMember(sym);
@@ -810,6 +840,8 @@ void SymbolTable::reportDuplicate(Symbol *existing, InputFile *newFile,
 Symbol *SymbolTable::addAbsolute(StringRef n, COFFSymbolRef sym) {
   auto [s, wasInserted] = insert(n, nullptr);
   s->isUsedInRegularObj = true;
+  if (recordForVC6Search())
+    addVC6Name(n, /*counts=*/true);
   if (wasInserted || isa<Undefined>(s) || s->isLazy())
     replaceSymbol<DefinedAbsolute>(s, ctx, n, sym);
   else if (auto *da = dyn_cast<DefinedAbsolute>(s)) {
@@ -885,6 +917,8 @@ DefinedImportData *SymbolTable::addImportData(StringRef n, ImportFile *f,
                                               Chunk *&location) {
   auto [s, wasInserted] = insert(n, nullptr);
   s->isUsedInRegularObj = true;
+  if (recordForVC6Search())
+    addVC6Name(n, /*counts=*/false);
   if (wasInserted || isa<Undefined>(s) || s->isLazy()) {
     replaceSymbol<DefinedImportData>(s, n, f, location);
     return cast<DefinedImportData>(s);
@@ -898,6 +932,8 @@ Defined *SymbolTable::addImportThunk(StringRef name, DefinedImportData *id,
                                      ImportThunkChunk *chunk) {
   auto [s, wasInserted] = insert(name, nullptr);
   s->isUsedInRegularObj = true;
+  if (recordForVC6Search())
+    addVC6Name(name, /*counts=*/false);
   if (wasInserted || isa<Undefined>(s) || s->isLazy()) {
     replaceSymbol<DefinedImportThunk>(s, ctx, name, id, chunk);
     return cast<Defined>(s);

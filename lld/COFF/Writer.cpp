@@ -220,6 +220,7 @@ private:
   void createDebugChunks();
   void createImportTables();
   void appendImportThunks();
+  std::vector<Chunk *> getChunksWithImportThunks();
   void locateImportTables();
   void createExportTable();
   void mergeSections();
@@ -310,6 +311,10 @@ private:
 
   // List of Arm64EC export thunks.
   std::vector<std::pair<Chunk *, Defined *>> exportThunks;
+
+  // Import thunks that getChunksWithImportThunks() put among the input
+  // files' chunks.
+  DenseSet<Chunk *> placedImportThunks;
 
   uint64_t fileSize;
   uint32_t pointerToSymbolTable = 0;
@@ -1130,7 +1135,14 @@ void Writer::createSections() {
       file->sortChunksBySectionOrder();
 
   // Then bin chunks by name and output characteristics.
-  for (Chunk *c : ctx.symtab.getChunks()) {
+  for (Chunk *c : getChunksWithImportThunks()) {
+    // A thunk from getChunksWithImportThunks() joins the .text of the files
+    // around it: vc6 link.exe's import thunks are .text contributions of
+    // import members.
+    if (isa<ImportThunkChunk>(c)) {
+      createPartialSection(".text", code | r | x)->chunks.push_back(c);
+      continue;
+    }
     auto *sc = dyn_cast<SectionChunk>(c);
     if (sc && !sc->live) {
       if (ctx.config.verbose)
@@ -1389,6 +1401,33 @@ void Writer::createImportTables() {
   }
 }
 
+// The input files' chunks in order. After vc6 link.exe's library search, each
+// import thunk also goes among them, after the chunks of the object files
+// loaded before its import member, which is where link.exe puts it.
+std::vector<Chunk *> Writer::getChunksWithImportThunks() {
+  if (!ctx.symtab.vc6LibrarySearch())
+    return ctx.symtab.getChunks();
+
+  std::vector<Chunk *> res;
+  auto imp = ctx.importFileInstances.begin();
+  auto impEnd = ctx.importFileInstances.end();
+  for (size_t i = 0, e = ctx.objFileInstances.size(); i <= e; ++i) {
+    for (; imp != impEnd && (*imp)->objFilesBefore <= i; ++imp) {
+      ImportFile *file = *imp;
+      auto *sym = dyn_cast_or_null<DefinedImportThunk>(file->thunkSym);
+      if (!file->live || !sym || !sym->getChunk()->live)
+        continue;
+      placedImportThunks.insert(sym->getChunk());
+      res.push_back(sym->getChunk());
+    }
+    if (i < e) {
+      ArrayRef<Chunk *> v = ctx.objFileInstances[i]->getChunks();
+      res.insert(res.end(), v.begin(), v.end());
+    }
+  }
+  return res;
+}
+
 void Writer::appendImportThunks() {
   if (ctx.importFileInstances.empty())
     return;
@@ -1402,7 +1441,7 @@ void Writer::appendImportThunks() {
       if (!isa<DefinedImportThunk>(file->thunkSym))
         Fatal(ctx) << file->thunkSym << " was replaced";
       auto *chunk = cast<DefinedImportThunk>(file->thunkSym)->getChunk();
-      if (chunk->live)
+      if (chunk->live && !placedImportThunks.count(chunk))
         textSec->addChunk(chunk);
     }
 

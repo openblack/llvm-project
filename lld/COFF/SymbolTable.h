@@ -130,6 +130,34 @@ public:
   // A list of EC EXP+ symbols.
   std::vector<Symbol *> expSymbols;
 
+  // vc6 link.exe's library search (see LinkerDriver::searchLibrariesLikeVC6),
+  // which i386 links get, except MinGW ones. Until it has run, a reference to
+  // an archive symbol loads nothing. Every referenced symbol is kept in
+  // first-reference order, and every archive in the order it was read, for
+  // the search to work through.
+  bool vc6LibrarySearch() const;
+  bool deferArchiveLoads() const;
+  bool recordForVC6Search() const;
+  bool vc6SearchDone = false;
+  std::vector<Symbol *> vc6Refs;
+  llvm::DenseSet<Symbol *> vc6RefSet;
+  std::vector<ArchiveFile *> vc6Archives;
+  // The names objects, the driver and import members have put in the symbol
+  // table, and how many of them objects and the driver put there (import
+  // members add theirs silently). The search uses the count to tell whether
+  // a library could find anything new.
+  llvm::DenseSet<llvm::CachedHashStringRef> vc6Names;
+  uint64_t vc6NameCount = 0;
+  void addVC6Name(StringRef name, bool counts) {
+    if (vc6Names.insert(llvm::CachedHashStringRef(name)).second && counts)
+      ++vc6NameCount;
+  }
+  // Where the search had got to, kept for its next run: the name count as of
+  // each archive's last search, and as of the last time it reached the end
+  // of the list.
+  std::vector<int64_t> vc6SearchedAt;
+  int64_t vc6EndOfListAt = -1;
+
   // Iterates symbols in non-determinstic hash table order.
   template <typename T> void forEachSymbol(T callback) {
     for (auto &pair : symMap)

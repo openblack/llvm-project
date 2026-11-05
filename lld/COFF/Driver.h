@@ -197,6 +197,8 @@ private:
   void enqueueTask(std::function<void()> task);
   bool run();
 
+  void searchLibrariesLikeVC6();
+
   std::list<std::function<void()>> taskQueue;
   std::vector<StringRef> filePaths;
   std::vector<MemoryBufferRef> resources;

@@ -12,6 +12,7 @@
 #include "Config.h"
 #include "lld/Common/LLVM.h"
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/CachedHashString.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/StringSet.h"
@@ -126,11 +127,20 @@ public:
   // Enqueues an archive member load for the given symbol. If we've already
   // enqueued a load for the same archive member, this function does nothing,
   // which ensures that we don't load the same member more than once.
-  void addMember(const Archive::Symbol &sym);
+  // Returns whether it enqueued a load.
+  bool addMember(const Archive::Symbol &sym);
+
+  // Whether the archive's symbol table has the given name. The first call
+  // builds an index of the symbol table.
+  bool definesSymbol(StringRef name);
+  // Enqueues a load of the member that defines the given symbol, if there is
+  // one and its load is not enqueued yet; returns whether it did.
+  bool addMemberFor(StringRef name);
 
 private:
   std::unique_ptr<Archive> file;
   llvm::DenseSet<uint64_t> seen;
+  llvm::DenseMap<llvm::CachedHashStringRef, Archive::Symbol> symbolIndex;
 };
 
 // .obj or .o file. This may be a member of an archive file.
@@ -374,6 +384,9 @@ public:
 
   DefinedImportData *impSym = nullptr;
   Defined *thunkSym = nullptr;
+  // The number of object files loaded before this one; vc6 link.exe puts the
+  // thunk between their code and the code of those after it.
+  size_t objFilesBefore = 0;
   ImportThunkChunkARM64EC *impchkThunk = nullptr;
   std::string dllName;
 
