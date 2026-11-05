@@ -1197,6 +1197,16 @@ void Writer::createSections() {
         (pSec->name == ".idata$5" || pSec->name == ".idata$9"))
       continue;
 
+    // link.exe starts a $-grouped section at the largest alignment of its
+    // contributions, not at the first one's own: give the first that alignment.
+    if (pSec->name.contains('$') && !pSec->chunks.empty()) {
+      uint32_t groupAlign = 1;
+      for (Chunk *c : pSec->chunks)
+        groupAlign = std::max(groupAlign, c->getAlignment());
+      if (pSec->chunks.front()->getAlignment() < groupAlign)
+        pSec->chunks.front()->setAlignment(groupAlign);
+    }
+
     Log(ctx) << "=== Processing input partial section: " << pSec->name << ", chars=" << llvm::format_hex(outChars, 8);
     OutputSection *sec = createSection(name, outChars);
     for (Chunk *c : pSec->chunks)
