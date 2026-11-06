@@ -672,6 +672,21 @@ void ObjFile::handleComdatSelection(
     selection = leaderSelection = IMAGE_COMDAT_SELECT_ANY;
   }
 
+  // Replace the existing comdat symbol with the new one. The old section and
+  // its associative children have already been read; drop them, or with
+  // /opt:noref (where every chunk starts out live and nothing is marked)
+  // they would still make it into the output next to the new copy.
+  auto replaceLeader = [&] {
+    StringRef name = check(coffObj->getSymbolName(sym));
+    leaderChunk->live = false;
+    for (SectionChunk &child : leaderChunk->children())
+      child.live = false;
+    replaceSymbol<DefinedRegular>(leader, this, name, /*IsCOMDAT*/ true,
+                                  /*IsExternal*/ true, sym.getGeneric(),
+                                  nullptr);
+    prevailing = true;
+  };
+
   if ((selection == IMAGE_COMDAT_SELECT_ANY &&
        leaderSelection == IMAGE_COMDAT_SELECT_LARGEST) ||
       (selection == IMAGE_COMDAT_SELECT_LARGEST &&
@@ -750,20 +765,8 @@ void ObjFile::handleComdatSelection(
     llvm_unreachable("createDefined not called for associative comdats");
 
   case IMAGE_COMDAT_SELECT_LARGEST:
-    if (leaderChunk->getSize() < getSection(sym)->SizeOfRawData) {
-      // Replace the existing comdat symbol with the new one.
-      StringRef name = check(coffObj->getSymbolName(sym));
-      // FIXME: This is incorrect: With /opt:noref, the previous sections
-      // make it into the final executable as well. Correct handling would
-      // be to undo reading of the whole old section that's being replaced,
-      // or doing one pass that determines what the final largest comdat
-      // is for all IMAGE_COMDAT_SELECT_LARGEST comdats and then reading
-      // only the largest one.
-      replaceSymbol<DefinedRegular>(leader, this, name, /*IsCOMDAT*/ true,
-                                    /*IsExternal*/ true, sym.getGeneric(),
-                                    nullptr);
-      prevailing = true;
-    }
+    if (leaderChunk->getSize() < getSection(sym)->SizeOfRawData)
+      replaceLeader();
     break;
 
   case IMAGE_COMDAT_SELECT_NEWEST:

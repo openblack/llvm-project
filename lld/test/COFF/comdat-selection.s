@@ -60,8 +60,9 @@ symbol:
 # LARGEST1: Contents of section .text:
 # LARGEST1:   180001000 01000000 ....
 
-# FIXME: Make this pass when /opt:noref is passed.
 # RUN: lld-link /include:symbol /dll /noentry /nodefaultlib %t.largest.short.2.obj %t.largest.obj /out:%t.exe
+# RUN: llvm-objdump -s %t.exe | FileCheck --check-prefix=LARGEST2 %s
+# RUN: lld-link /opt:noref /include:symbol /dll /noentry /nodefaultlib %t.largest.short.2.obj %t.largest.obj /out:%t.exe
 # RUN: llvm-objdump -s %t.exe | FileCheck --check-prefix=LARGEST2 %s
 # LARGEST2: Contents of section .text:
 # LARGEST2:   180001000 01000000 ....
