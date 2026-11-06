@@ -691,6 +691,17 @@ void ObjFile::handleComdatSelection(
        leaderSelection == IMAGE_COMDAT_SELECT_LARGEST) ||
       (selection == IMAGE_COMDAT_SELECT_LARGEST &&
        leaderSelection == IMAGE_COMDAT_SELECT_ANY)) {
+    // vc6 link.exe goes by the leader's own selection instead: a "largest"
+    // copy always replaces an "any" leader, even a bigger one, while a
+    // "largest" leader is only replaced by a bigger copy. Either way the
+    // copy that wins keeps its own selection, which then decides against the
+    // next copy.
+    if (ctx.config.machine == I386 && !ctx.config.mingw) {
+      if (leaderSelection == IMAGE_COMDAT_SELECT_ANY ||
+          leaderChunk->getSize() < getSection(sym)->SizeOfRawData)
+        replaceLeader();
+      return;
+    }
     // cl.exe picks "any" for vftables when building with /GR- and
     // "largest" when building with /GR. To be able to link object files
     // compiled with each flag, "any" and "largest" are merged as "largest".
