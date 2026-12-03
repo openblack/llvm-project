@@ -16,7 +16,9 @@ jobs:
       - name: Configure llvm cmake
         uses: llvm/actions/configure-llvm-project@a1ea791b03c8e61f53a0e66f2f73db283aa0f01e
         with:
-          cmake_args: -Bbuild -Sllvm -G Ninja -DCMAKE_BUILD_TYPE=Release -DLLVM_TARGETS_TO_BUILD=X86 -DLLVM_ENABLE_PROJECTS="lld;clang"
+          # No libxml2: lld-link only needs it to merge manifests, and the runner's
+          # libxml2 soname (libxml2.so.16 since 2.14) is missing on older distros.
+          cmake_args: -Bbuild -Sllvm -G Ninja -DCMAKE_BUILD_TYPE=Release -DLLVM_TARGETS_TO_BUILD=X86 -DLLVM_ENABLE_PROJECTS="lld;clang" -DLLVM_ENABLE_LIBXML2=OFF
       - name: Build llvm core
         run:  cmake --build build --target LLVMCore
       - name: Build llvm code gen
