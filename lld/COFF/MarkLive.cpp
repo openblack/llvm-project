@@ -59,6 +59,10 @@ void markLive(COFFLinkerContext &ctx) {
     } else if (auto *sym = dyn_cast<DefinedImportThunk>(b)) {
       addImportFile(sym->wrappedSym->file);
       sym->getChunk()->live = true;
+    } else if (auto *sym = dyn_cast<DefinedCommon>(b)) {
+      // A common is laid out only if something live refers to it, as with
+      // vc6 link.exe's /opt:ref, which drops a common only dead code uses.
+      sym->getChunk()->live = true;
     }
   };
 

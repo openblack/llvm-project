@@ -1120,11 +1120,13 @@ void Writer::createSections() {
   // A CommonChunk was created for every common symbol in every input object,
   // but symbol resolution keeps at most one per name (and a regular
   // definition may supersede even that one). Mark the chunks backing the
-  // surviving DefinedCommon symbols; the rest must not occupy bss.
-  ctx.symtab.forEachSymbol([](Symbol *s) {
-    if (auto *dc = dyn_cast<DefinedCommon>(s))
-      dc->getChunk()->live = true;
-  });
+  // surviving DefinedCommon symbols; the rest must not occupy bss. With
+  // /opt:ref, markLive has marked the ones something live refers to.
+  if (!ctx.config.doGC)
+    ctx.symtab.forEachSymbol([](Symbol *s) {
+      if (auto *dc = dyn_cast<DefinedCommon>(s))
+        dc->getChunk()->live = true;
+    });
 
   // Restore each input file's section-table order. Associative COMDATs are
   // read in a deferred pass (their parent's leader must be seen first), which
