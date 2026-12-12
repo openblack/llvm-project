@@ -1190,6 +1190,8 @@ void LinkerDriver::searchLibrariesLikeVC6() {
     } else {
       idle = 0;
       ArchiveFile *lib = libs[i];
+      symtab.vc6Visits.resize(libs.size(), 0);
+      size_t numObjects = ctx.objFileInstances.size();
       for (size_t j = 0; j < refs.size(); ++j) {
         Symbol *s = refs[j];
         if (!isUnresolved(s) || !lib->addMemberFor(s->getName()))
@@ -1211,6 +1213,9 @@ void LinkerDriver::searchLibrariesLikeVC6() {
                             /*counts=*/true);
         }
       }
+      if (symtab.vc6Visits[i]++ > 0)
+        for (size_t k = numObjects; k < ctx.objFileInstances.size(); ++k)
+          ctx.objFileInstances[k]->vc6LatePass = true;
       searchedAt[i] = symtab.vc6NameCount;
       searchedAt.resize(libs.size(), endOfListAt);
     }

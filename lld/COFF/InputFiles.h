@@ -98,6 +98,10 @@ public:
   // An archive file name if this file is created from an archive.
   StringRef parentName;
 
+  // A member vc6 link.exe's search pulled on a later visit to its library
+  // than the first (see Writer's layout of common symbols).
+  bool vc6LatePass = false;
+
   // Returns .drectve section contents if exist.
   StringRef getDirectives() { return directives; }
 

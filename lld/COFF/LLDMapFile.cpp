@@ -107,12 +107,26 @@ void lld::coff::writeLLDMapFile(const COFFLinkerContext &ctx) {
   // Print out the header line.
   os << "Address  Size     Align Out     In      Symbol\n";
 
+  // Common symbols have a chunk of their own each, outside any section.
+  DenseMap<const Chunk *, DefinedCommon *> commons;
+  for (ObjFile *file : ctx.objFileInstances)
+    for (Symbol *s : file->getSymbols())
+      if (auto *dc = dyn_cast_or_null<DefinedCommon>(s))
+        commons[dc->getChunk()] = dc;
+
   // Print out file contents.
   for (OutputSection *sec : ctx.outputSections) {
     writeHeader(os, sec->getRVA(), sec->getVirtualSize(), /*align=*/pageSize);
     os << sec->name << '\n';
 
     for (Chunk *c : sec->chunks) {
+      if (auto it = commons.find(c); it != commons.end()) {
+        writeHeader(os, c->getRVA(), c->getSize(), c->getAlignment());
+        os << indent8 << "<common>:(" << c->getSectionName() << ")\n";
+        writeHeader(os, c->getRVA(), 0, 0);
+        os << indent16 << it->second->getName() << '\n';
+        continue;
+      }
       auto *sc = dyn_cast<SectionChunk>(c);
       if (!sc)
         continue;

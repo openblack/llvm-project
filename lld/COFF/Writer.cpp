@@ -1151,9 +1151,13 @@ void Writer::createSections() {
         sc->printDiscardedMessage();
       continue;
     }
-    if (auto *cc = dyn_cast<CommonChunk>(c))
+    if (auto *cc = dyn_cast<CommonChunk>(c)) {
       if (!cc->live)
         continue;
+      // vc6 link.exe lays the commons out after every .bss (see below).
+      if (ctx.config.machine == I386)
+        continue;
+    }
     StringRef name = c->getSectionName();
     if (shouldStripSectionSuffix(sc, name, ctx.config.mingw))
       name = name.split('$').first;
@@ -1164,6 +1168,51 @@ void Writer::createSections() {
     PartialSection *pSec = createPartialSection(name,
                                                 c->getOutputCharacteristics());
     pSec->chunks.push_back(c);
+  }
+
+  // vc6 link.exe gives the common symbols their storage after every object's
+  // .bss: first those of the objects on the command line, then those of the
+  // members its search pulled on a later visit to their library than the
+  // first, then those of each library's other members, library by library in
+  // the order it searched them. Each of these groups holds its modules from
+  // the last one loaded to the first, and a module its commons from the last
+  // in its symbol table to the first.
+  if (ctx.config.machine == I386) {
+    std::map<StringRef, size_t> libraryIndex;
+    for (ArchiveFile *lib : ctx.symtab.vc6Archives)
+      libraryIndex.try_emplace(lib->getName(), libraryIndex.size() + 2);
+    struct Common {
+      size_t group, module, index;
+      CommonChunk *chunk;
+    };
+    std::vector<Common> commons;
+    size_t module = 0;
+    for (ObjFile *file : ctx.objFileInstances) {
+      size_t group = 0;
+      if (file->vc6LatePass) {
+        group = 1;
+      } else if (!file->parentName.empty()) {
+        auto it = libraryIndex.find(file->parentName);
+        group = it == libraryIndex.end() ? libraryIndex.size() + 2 : it->second;
+      }
+      size_t index = 0;
+      for (Chunk *c : file->getChunks())
+        if (auto *cc = dyn_cast<CommonChunk>(c)) {
+          if (cc->live)
+            commons.push_back({group, module, index, cc});
+          ++index;
+        }
+      ++module;
+    }
+    llvm::stable_sort(commons, [](const Common &a, const Common &b) {
+      return std::tie(a.group, b.module, b.index) <
+             std::tie(b.group, a.module, a.index);
+    });
+    if (!commons.empty()) {
+      PartialSection *pSec = createPartialSection(".bss", bss | r | w);
+      for (const Common &c : commons)
+        pSec->chunks.push_back(c.chunk);
+    }
   }
 
   fixPartialSectionChars(".rsrc", data | r);

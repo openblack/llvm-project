@@ -142,6 +142,8 @@ public:
   std::vector<Symbol *> vc6Refs;
   llvm::DenseSet<Symbol *> vc6RefSet;
   std::vector<ArchiveFile *> vc6Archives;
+  // How many times the search has gone through each of them.
+  std::vector<unsigned> vc6Visits;
   // The names objects, the driver and import members have put in the symbol
   // table, and how many of them objects and the driver put there (import
   // members add theirs silently). The search uses the count to tell whether
