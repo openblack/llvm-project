@@ -1772,6 +1772,26 @@ void Writer::mergeSections() {
       from->name = toName;
       continue;
     }
+    // vc6 link.exe starts a section it merges into another at the strictest
+    // alignment any of its contributions asks for, not just at the first
+    // one's: .data after .CRT begins on the boundary its most aligned
+    // contribution needs. The import tables are the linker's own, laid out on
+    // four bytes whatever alignment an object that carries them claims.
+    if (ctx.config.machine == I386 && ctx.symtab.vc6LibrarySearch() &&
+        p.first != ".idata" && !from->chunks.empty()) {
+      uint32_t align = 1;
+      for (Chunk *c : from->chunks)
+        align = std::max(align, c->getAlignment());
+      from->chunks.front()->setAlignment(align);
+      // .CRT comes ahead of the section it is merged into, so that one's own
+      // contributions are what begins on a boundary.
+      if (p.first == ".CRT" && !to->chunks.empty()) {
+        align = 1;
+        for (Chunk *c : to->chunks)
+          align = std::max(align, c->getAlignment());
+        to->chunks.front()->setAlignment(align);
+      }
+    }
     to->merge(from, ctx);
   }
 
